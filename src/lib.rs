@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 mod import;
 
 pub use import::{
-    parse_outline_from_document_dir, parse_outline_from_document_path, DocumentDirImport, SourceFormat,
+    import_document, import_document_dir_with_diagnose, import_document_with_diagnose,
+    parse_outline_from_document_dir, parse_outline_from_document_path, DocumentDirImport,
+    DocumentDirImportWithDiagnose, DocumentImport, DocumentImportWithDiagnose, SourceFormat,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

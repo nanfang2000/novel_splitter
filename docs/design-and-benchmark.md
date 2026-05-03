@@ -77,11 +77,17 @@
 - `parse_outline_from_document_path(path, options, on_progress) -> Result<NovelOutline, String>`
   - 按扩展名自动识别输入格式：txt/epub/docx/md/html/pdf
   - 对非 TXT：先抽取文本并生成“合成 TXT”（用卷/章标题行做边界），再复用现有解析器
+  - EPUB：优先读取 TOC（`toc.ncx` / `nav.xhtml`）生成章节标题与顺序
 - `parse_outline_from_document_dir(dir, options, on_progress) -> Result<DocumentDirImport, String>`
   - 递归扫描目录内的章节文件（txt/epub/docx/md/html/pdf），按相对路径“自然排序”合并
+  - 若存在 `manifest.txt` / `toc.txt` / `index.txt`：优先按清单文件列出的相对路径顺序合并，其余文件再按自然排序追加
   - 默认映射：目录=卷、文件=章；卷名取目录名，章名取文件名（stem）
   - 返回 `DocumentDirImport { merged_path, outline }`，其中 `merged_path` 是内部生成的合成 TXT（便于 split/debug）
   - 说明：内部会使用特殊标记 `@@V` / `@@C` 生成稳定边界，并禁用后验校验（避免对合成编号做 numeric 校验）
+- 面向 Tauri 的“一步到位”入口（保留 merged_path 供预览/调参重跑/后续 split）
+  - `import_document(path, options, on_progress) -> Result<DocumentImport, String>`
+  - `import_document_with_diagnose(path, options, diag_options, on_progress) -> Result<DocumentImportWithDiagnose, String>`
+  - `import_document_dir_with_diagnose(dir, options, diag_options, on_progress) -> Result<DocumentDirImportWithDiagnose, String>`
 - `parse_outline_from_path_validated(...)`：显式走“后验校验”的版本（内部被 `parse_outline_from_path` 调用）
 - `split_to_dir(path, outline, out_dir) -> Result<Vec<PathBuf>, String>`
   - 按行号二次流式读取落盘（避免整本读入内存）
@@ -138,6 +144,7 @@
   - `cargo run --quiet --example inspect_doc -- "<path>"`
 - 目录递归（目录=卷、文件=章）：
   - `cargo run --quiet --example inspect_doc -- "<dir>"`
+  - 可选：在目录根部放置 `toc.txt`（每行一个相对路径）控制章节合并顺序
 
 ### 诊断 JSON 字段（简要）
 

@@ -88,3 +88,21 @@ fn import_dir_dir_as_volume_file_as_chapter() {
     assert_eq!(res.outline.chapters.len(), 3);
     assert!(res.outline.volumes.iter().any(|v| v.title.contains("卷")));
 }
+
+#[test]
+fn import_dir_manifest_order() {
+    let dir = mk_temp_dir("novel_splitter_import_manifest");
+    let v1 = dir.join("卷一");
+    fs::create_dir_all(&v1).unwrap();
+    write_utf8(&v1.join("02_b.md"), "## b\n\n正文\n");
+    write_utf8(&v1.join("01_a.md"), "## a\n\n正文\n");
+    write_utf8(&dir.join("toc.txt"), "卷一/02_b.md\n卷一/01_a.md\n");
+
+    let mut options = ParseOptions::default();
+    options.include_preface_if_any = false;
+    options.enable_post_validate = false;
+
+    let res = parse_outline_from_document_dir(&dir, &options, |_| {}).unwrap();
+    assert_eq!(res.outline.chapters.len(), 2);
+    assert!(res.outline.chapters[0].title.to_ascii_lowercase().contains("b"));
+}

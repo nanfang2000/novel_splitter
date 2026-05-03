@@ -11,7 +11,7 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
-use crate::{parse_outline_from_path, ParseOptions};
+use crate::{diagnose_path, parse_outline_from_path, DiagnoseOptions, DiagnoseReport, ParseOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +28,26 @@ pub enum SourceFormat {
 pub struct DocumentDirImport {
     pub merged_path: PathBuf,
     pub outline: crate::NovelOutline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentImport {
+    pub merged_path: Option<PathBuf>,
+    pub outline: crate::NovelOutline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentImportWithDiagnose {
+    pub merged_path: Option<PathBuf>,
+    pub outline: crate::NovelOutline,
+    pub diagnose: DiagnoseReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentDirImportWithDiagnose {
+    pub merged_path: PathBuf,
+    pub outline: crate::NovelOutline,
+    pub diagnose: DiagnoseReport,
 }
 
 fn detect_format(path: &Path) -> SourceFormat {
@@ -135,10 +155,51 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
                 .as_str(),
             "txt" | "epub" | "docx" | "md" | "markdown" | "html" | "htm" | "xhtml" | "pdf"
         ) {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name == "manifest.txt" || name == "toc.txt" || name == "index.txt" {
+                continue;
+            }
             out.push(p);
         }
     }
     Ok(())
+}
+
+fn read_manifest(root: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    let candidates = ["manifest.txt", "toc.txt", "index.txt"];
+    let mut manifest_path = None;
+    for n in candidates {
+        let p = root.join(n);
+        if p.is_file() {
+            manifest_path = Some(p);
+            break;
+        }
+    }
+    let Some(p) = manifest_path else { return Ok(None) };
+    let raw = extract_from_txt(&p)?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') || t.starts_with("//") {
+            continue;
+        }
+        let rel = t.trim_start_matches("./");
+        let fp = root.join(rel);
+        if fp.is_file() {
+            out.push(fp);
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 fn file_title(p: &Path) -> String {
@@ -174,6 +235,15 @@ fn extract_any(path: &Path) -> Result<String, String> {
     }
 }
 
+fn dir_import_parse_options(options: &ParseOptions) -> ParseOptions {
+    let mut po = options.clone();
+    po.volume_patterns = vec![r"(?m)^\s*@@V\s*([0-9]{1,6})\s*(.*)\s*$".to_string()];
+    po.numeric_chapter_patterns = vec![r"(?m)^\s*@@C\s*([0-9]{1,6})\s*(.+?)\s*$".to_string()];
+    po.enabled_rule_sets = vec![crate::RuleSet::NumericChapter, crate::RuleSet::SpecialChapter];
+    po.enable_post_validate = false;
+    po
+}
+
 pub fn parse_outline_from_document_dir<F>(
     dir: impl AsRef<Path>,
     options: &ParseOptions,
@@ -185,17 +255,46 @@ where
     let root = dir.as_ref();
     let mut files = Vec::new();
     collect_files(root, &mut files)?;
-    files.sort_by(|a, b| {
-        let ra = a.strip_prefix(root).ok();
-        let rb = b.strip_prefix(root).ok();
-        match (ra, rb) {
-            (Some(ra), Some(rb)) => cmp_natural(
-                &ra.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
-                &rb.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
-            ),
-            _ => cmp_natural(&a.to_string_lossy(), &b.to_string_lossy()),
+    let manifest = read_manifest(root)?;
+    if let Some(mut m) = manifest {
+        let mut rest = files;
+        rest.sort_by(|a, b| {
+            let ra = a.strip_prefix(root).ok();
+            let rb = b.strip_prefix(root).ok();
+            match (ra, rb) {
+                (Some(ra), Some(rb)) => cmp_natural(
+                    &ra.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+                    &rb.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+                ),
+                _ => cmp_natural(&a.to_string_lossy(), &b.to_string_lossy()),
+            }
+        });
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut ordered = Vec::new();
+        for p in m.drain(..) {
+            if seen.insert(p.clone()) {
+                ordered.push(p);
+            }
         }
-    });
+        for p in rest {
+            if seen.insert(p.clone()) {
+                ordered.push(p);
+            }
+        }
+        files = ordered;
+    } else {
+        files.sort_by(|a, b| {
+            let ra = a.strip_prefix(root).ok();
+            let rb = b.strip_prefix(root).ok();
+            match (ra, rb) {
+                (Some(ra), Some(rb)) => cmp_natural(
+                    &ra.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+                    &rb.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+                ),
+                _ => cmp_natural(&a.to_string_lossy(), &b.to_string_lossy()),
+            }
+        });
+    }
 
     let mut vol_order: Vec<String> = Vec::new();
     let mut vol_map: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
@@ -236,11 +335,7 @@ where
     let merged_path = write_temp_utf8(&merged)?;
     on_progress(crate::ProgressEvent::Started);
 
-    let mut po = options.clone();
-    po.volume_patterns = vec![r"(?m)^\s*@@V\s*([0-9]{1,6})\s*(.*)\s*$".to_string()];
-    po.numeric_chapter_patterns = vec![r"(?m)^\s*@@C\s*([0-9]{1,6})\s*(.+?)\s*$".to_string()];
-    po.enabled_rule_sets = vec![crate::RuleSet::NumericChapter, crate::RuleSet::SpecialChapter];
-    po.enable_post_validate = false;
+    let po = dir_import_parse_options(options);
 
     let mut outline = parse_outline_from_path(&merged_path, &po, on_progress)?;
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -639,6 +734,147 @@ fn extract_from_docx(path: &Path) -> Result<String, String> {
     Ok(strip_gutenberg_boilerplate(&build_from_headings(items)))
 }
 
+fn html_to_plain(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse("p").unwrap();
+    let mut out = String::new();
+    for p in doc.select(&sel) {
+        let t = p
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !t.is_empty() {
+            out.push_str(&t);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn zip_find_by_suffix(zip: &mut ZipArchive<Cursor<Vec<u8>>>, suffix: &str) -> Option<String> {
+    for i in 0..zip.len() {
+        if let Ok(f) = zip.by_index(i) {
+            let name = f.name().to_string();
+            if name.to_ascii_lowercase().ends_with(suffix) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn epub_parse_ncx(ncx_xml: &[u8]) -> Result<Vec<(u32, String, String)>, String> {
+    let mut reader = Reader::from_reader(Cursor::new(ncx_xml));
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+
+    let mut depth: u32 = 0;
+    let mut in_text = false;
+    let mut cur_title = String::new();
+    let mut cur_src = String::new();
+    let mut out = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XEvent::Start(e)) => {
+                let n = e.name().as_ref().to_vec();
+                if n.ends_with(b"navPoint") {
+                    depth += 1;
+                    cur_title.clear();
+                    cur_src.clear();
+                } else if n.ends_with(b"text") {
+                    in_text = true;
+                } else if n.ends_with(b"content") {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref().ends_with(b"src") {
+                            cur_src = a.unescape_value().map_err(|e| e.to_string())?.to_string();
+                        }
+                    }
+                }
+            }
+            Ok(XEvent::Empty(e)) => {
+                let n = e.name().as_ref().to_vec();
+                if n.ends_with(b"content") {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref().ends_with(b"src") {
+                            cur_src = a.unescape_value().map_err(|e| e.to_string())?.to_string();
+                        }
+                    }
+                }
+            }
+            Ok(XEvent::End(e)) => {
+                let n = e.name().as_ref().to_vec();
+                if n.ends_with(b"text") {
+                    in_text = false;
+                } else if n.ends_with(b"navPoint") {
+                    if !cur_title.trim().is_empty() && !cur_src.trim().is_empty() {
+                        out.push((depth, cur_title.trim().to_string(), cur_src.trim().to_string()));
+                    }
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+            }
+            Ok(XEvent::Text(e)) => {
+                if in_text {
+                    let t = e.unescape().map_err(|e| e.to_string())?;
+                    if !t.trim().is_empty() {
+                        cur_title.push_str(&t);
+                    }
+                }
+            }
+            Ok(XEvent::Eof) => break,
+            Err(e) => return Err(e.to_string()),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+fn epub_parse_nav_html(nav_html: &str) -> Vec<(u32, String, String)> {
+    let doc = Html::parse_document(nav_html);
+    let sel = Selector::parse("nav a").unwrap();
+    let mut out = Vec::new();
+    for a in doc.select(&sel) {
+        let href = a.value().attr("href").unwrap_or("").trim();
+        let title = a
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if href.is_empty() || title.is_empty() {
+            continue;
+        }
+        out.push((1, title, href.to_string()));
+    }
+    out
+}
+
+fn epub_should_skip_toc(title: &str, href: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    let h = href.trim().to_ascii_lowercase();
+    let bad = [
+        "cover",
+        "titlepage",
+        "title page",
+        "imprint",
+        "colophon",
+        "uncopyright",
+        "copyright",
+        "contents",
+        "license",
+        "edition",
+        "fulcrum",
+        "about",
+        "notes",
+    ];
+    bad.iter().any(|b| t == *b || t.contains(b) || h.contains(b))
+}
+
 fn epub_rootfile(container_xml: &[u8]) -> Result<String, String> {
     let mut reader = Reader::from_reader(Cursor::new(container_xml));
     reader.config_mut().trim_text(true);
@@ -747,10 +983,80 @@ fn extract_from_epub(path: &Path) -> Result<String, String> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    let mut toc: Vec<(u32, String, String)> = Vec::new();
+    if let Some(ncx_name) = zip_find_by_suffix(&mut zip, "toc.ncx") {
+        if let Ok(ncx) = read_zip_file(&mut zip, &ncx_name) {
+            toc = epub_parse_ncx(&ncx)?;
+        }
+    }
+    if toc.is_empty() {
+        if let Some(nav_name) = zip_find_by_suffix(&mut zip, "nav.xhtml") {
+            if let Ok(nav) = read_zip_file(&mut zip, &nav_name) {
+                toc = epub_parse_nav_html(&String::from_utf8_lossy(&nav));
+            }
+        }
+    }
+
     let volume_title = titles
         .into_iter()
         .find(|t| !t.trim().is_empty())
         .unwrap_or_default();
+
+    if !toc.is_empty() {
+        let has_nested = toc.iter().any(|(d, _, _)| *d >= 2);
+        let mut out_items: Vec<(u8, String, String)> = Vec::new();
+        if !volume_title.trim().is_empty() {
+            out_items.push((1, volume_title.trim().to_string(), String::new()));
+        }
+        let plain = String::new();
+
+        for (depth, title, src) in toc {
+            if epub_should_skip_toc(&title, &src) {
+                continue;
+            }
+            let src = src.split('#').next().unwrap_or("").to_string();
+            if src.is_empty() {
+                continue;
+            }
+            let lvl = if has_nested {
+                if depth <= 1 { 1 } else { 2 }
+            } else {
+                2
+            };
+            if lvl == 1 {
+                out_items.push((1, title, String::new()));
+                continue;
+            }
+
+            let name = if base.is_empty() {
+                src.clone()
+            } else {
+                format!("{}/{}", base, src)
+            };
+            if let Ok(xhtml) = read_zip_file(&mut zip, &name) {
+                let s = String::from_utf8_lossy(&xhtml).to_string();
+                let body = html_to_plain(&s);
+                out_items.push((2, title, body));
+            }
+        }
+
+        let mut combined = if out_items.is_empty() {
+            plain
+        } else {
+            let mut t = build_from_headings(out_items);
+            if !plain.trim().is_empty() {
+                if !t.ends_with('\n') {
+                    t.push('\n');
+                }
+                t.push_str(&plain);
+            }
+            t
+        };
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        return Ok(strip_gutenberg_boilerplate(&combined));
+    }
 
     let mut all_items: Vec<(u8, String, String)> = Vec::new();
     if !volume_title.trim().is_empty() {
@@ -851,6 +1157,107 @@ where
             res
         }
     }
+}
+
+pub fn import_document<F>(
+    path: impl AsRef<Path>,
+    options: &ParseOptions,
+    on_progress: F,
+) -> Result<DocumentImport, String>
+where
+    F: FnMut(crate::ProgressEvent),
+{
+    let path = path.as_ref();
+    match detect_format(path) {
+        SourceFormat::Txt => Ok(DocumentImport {
+            merged_path: None,
+            outline: parse_outline_from_path(path, options, on_progress)?,
+        }),
+        SourceFormat::Markdown => {
+            let text = extract_from_markdown(path)?;
+            let tmp = write_temp_utf8(&text)?;
+            let outline = parse_outline_from_path(&tmp, options, on_progress)?;
+            Ok(DocumentImport {
+                merged_path: Some(tmp),
+                outline,
+            })
+        }
+        SourceFormat::Html => {
+            let text = extract_from_html(path)?;
+            let tmp = write_temp_utf8(&text)?;
+            let outline = parse_outline_from_path(&tmp, options, on_progress)?;
+            Ok(DocumentImport {
+                merged_path: Some(tmp),
+                outline,
+            })
+        }
+        SourceFormat::Docx => {
+            let text = extract_from_docx(path)?;
+            let tmp = write_temp_utf8(&text)?;
+            let outline = parse_outline_from_path(&tmp, options, on_progress)?;
+            Ok(DocumentImport {
+                merged_path: Some(tmp),
+                outline,
+            })
+        }
+        SourceFormat::Epub => {
+            let text = extract_from_epub(path)?;
+            let tmp = write_temp_utf8(&text)?;
+            let outline = parse_outline_from_path(&tmp, options, on_progress)?;
+            Ok(DocumentImport {
+                merged_path: Some(tmp),
+                outline,
+            })
+        }
+        SourceFormat::Pdf => {
+            let text = extract_from_pdf(path)?;
+            let tmp = write_temp_utf8(&text)?;
+            let outline = parse_outline_from_path(&tmp, options, on_progress)?;
+            Ok(DocumentImport {
+                merged_path: Some(tmp),
+                outline,
+            })
+        }
+    }
+}
+
+pub fn import_document_with_diagnose<F>(
+    path: impl AsRef<Path>,
+    options: &ParseOptions,
+    diag_options: &DiagnoseOptions,
+    mut on_progress: F,
+) -> Result<DocumentImportWithDiagnose, String>
+where
+    F: FnMut(crate::ProgressEvent),
+{
+    let path = path.as_ref();
+    let imported = import_document(path, options, &mut on_progress)?;
+    let diagnose_target = imported.merged_path.as_deref().unwrap_or(path);
+    let diagnose = diagnose_path(diagnose_target, options, diag_options)?;
+    Ok(DocumentImportWithDiagnose {
+        merged_path: imported.merged_path,
+        outline: imported.outline,
+        diagnose,
+    })
+}
+
+pub fn import_document_dir_with_diagnose<F>(
+    dir: impl AsRef<Path>,
+    options: &ParseOptions,
+    diag_options: &DiagnoseOptions,
+    on_progress: F,
+) -> Result<DocumentDirImportWithDiagnose, String>
+where
+    F: FnMut(crate::ProgressEvent),
+{
+    let imported = parse_outline_from_document_dir(dir, options, on_progress)?;
+    let po = dir_import_parse_options(options);
+    let diagnose = diagnose_path(&imported.merged_path, &po, diag_options)?;
+    Ok(DocumentDirImportWithDiagnose {
+        merged_path: imported.merged_path,
+        outline: imported.outline,
+        diagnose,
+    })
 }
 
 #[cfg(test)]
