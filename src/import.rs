@@ -57,6 +57,42 @@ fn write_temp_utf8(text: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+fn strip_gutenberg_boilerplate(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut start = 0usize;
+    if let Some(i) = lower.find("*** start of") {
+        if lower[i..].contains("project gutenberg") && lower[i..].contains("ebook") {
+            if let Some(nl) = text[i..].find('\n') {
+                start = i + nl + 1;
+            }
+        }
+    }
+    let mut end = text.len();
+    if let Some(i) = lower.find("*** end of") {
+        if lower[i..].contains("project gutenberg") && lower[i..].contains("ebook") {
+            end = end.min(i);
+        }
+    }
+    if let Some(i) = lower.find("the full project gutenberg") {
+        end = end.min(i);
+    }
+    if let Some(i) = lower.find("project gutenberg-tm license") {
+        end = end.min(i);
+    }
+
+    let mut s = if start < end {
+        &text[start..end]
+    } else {
+        text
+    }
+    .trim();
+
+    while s.starts_with('\u{feff}') {
+        s = s.trim_start_matches('\u{feff}').trim_start();
+    }
+    s.to_string()
+}
+
 fn build_synthetic_text(
     volumes: Vec<String>,
     chapters: Vec<String>,
@@ -164,9 +200,9 @@ fn extract_from_markdown(path: &Path) -> Result<String, String> {
         items.push((l, cur_title.trim().to_string(), cur_body.trim().to_string()));
     }
     if items.is_empty() {
-        return Ok(md);
+        return Ok(strip_gutenberg_boilerplate(&md));
     }
-    Ok(build_from_headings(items))
+    Ok(strip_gutenberg_boilerplate(&build_from_headings(items)))
 }
 
 fn html_extract_items(html: &str) -> (Vec<(u8, String, String)>, String) {
@@ -261,9 +297,9 @@ fn html_extract_items(html: &str) -> (Vec<(u8, String, String)>, String) {
 fn extract_from_html_string(html: &str) -> String {
     let (items, plain) = html_extract_items(html);
     if items.is_empty() {
-        return plain;
+        return strip_gutenberg_boilerplate(&plain);
     }
-    build_from_headings(items)
+    strip_gutenberg_boilerplate(&build_from_headings(items))
 }
 
 fn extract_from_html(path: &Path) -> Result<String, String> {
@@ -389,9 +425,9 @@ fn extract_from_docx(path: &Path) -> Result<String, String> {
             text.push_str(t);
             text.push('\n');
         }
-        return Ok(text);
+        return Ok(strip_gutenberg_boilerplate(&text));
     }
-    Ok(build_from_headings(items))
+    Ok(strip_gutenberg_boilerplate(&build_from_headings(items)))
 }
 
 fn epub_rootfile(container_xml: &[u8]) -> Result<String, String> {
@@ -550,11 +586,13 @@ fn extract_from_epub(path: &Path) -> Result<String, String> {
     if !combined.ends_with('\n') {
         combined.push('\n');
     }
-    Ok(combined)
+    Ok(strip_gutenberg_boilerplate(&combined))
 }
 
 fn extract_from_pdf(path: &Path) -> Result<String, String> {
-    pdf_extract::extract_text(path).map_err(|e| e.to_string())
+    pdf_extract::extract_text(path)
+        .map_err(|e| e.to_string())
+        .map(|t| strip_gutenberg_boilerplate(&t))
 }
 
 pub fn parse_outline_from_document_path<F>(
@@ -603,5 +641,26 @@ where
             let _ = fs::remove_file(&tmp);
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_gutenberg_boilerplate;
+
+    #[test]
+    fn strip_gutenberg_markers() {
+        let s = concat!(
+            "header\n",
+            "*** START OF THIS PROJECT GUTENBERG EBOOK TEST ***\n",
+            "line1\n",
+            "line2\n",
+            "THE FULL PROJECT GUTENBERG LICENSE\n",
+            "license\n",
+            "*** END OF THIS PROJECT GUTENBERG EBOOK TEST ***\n",
+            "tail\n",
+        );
+        let out = strip_gutenberg_boilerplate(s);
+        assert_eq!(out, "line1\nline2");
     }
 }
