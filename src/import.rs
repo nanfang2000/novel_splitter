@@ -169,67 +169,100 @@ fn extract_from_markdown(path: &Path) -> Result<String, String> {
     Ok(build_from_headings(items))
 }
 
-fn extract_from_html_string(html: &str) -> String {
+fn html_extract_items(html: &str) -> (Vec<(u8, String, String)>, String) {
     let doc = Html::parse_document(html);
-    let sel_h1 = Selector::parse("h1").unwrap();
-    let sel_h2 = Selector::parse("h2").unwrap();
-    let sel_h3 = Selector::parse("h3").unwrap();
-    let sel_p = Selector::parse("p").unwrap();
+    let sel = Selector::parse("h1, h2, h3, p").unwrap();
 
     let mut items: Vec<(u8, String, String)> = Vec::new();
     let mut cur_level: Option<u8> = None;
     let mut cur_title = String::new();
     let mut cur_body = String::new();
+    let mut plain = String::new();
 
-    let mut headings: Vec<(u8, String)> = Vec::new();
-    for h in doc.select(&sel_h1) {
-        headings.push((1, h.text().collect::<String>()));
-    }
-    for h in doc.select(&sel_h2) {
-        headings.push((2, h.text().collect::<String>()));
-    }
-    for h in doc.select(&sel_h3) {
-        headings.push((3, h.text().collect::<String>()));
-    }
+    for el in doc.select(&sel) {
+        let name = el.value().name();
+        if name == "h1" || name == "h2" || name == "h3" {
+            let title = el
+                .text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let trimmed = title.trim();
+            if name == "h2" || name == "h3" {
+                if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() <= 12 {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("project gutenberg")
+                    || lower.contains("license")
+                    || lower == "contents"
+                    || lower.starts_with("by ")
+                {
+                    continue;
+                }
+                let mut ok = false;
+                if lower.contains("chapter") {
+                    ok = true;
+                } else if trimmed.starts_with('第') && trimmed.contains('章') {
+                    ok = true;
+                } else if trimmed.len() <= 12 {
+                    let t = trimmed
+                        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '·' | '-' | '—' | '–' | ':' | '：'));
+                    if !t.is_empty()
+                        && t.chars().all(|c| c.is_ascii_digit() || matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M' | 'i' | 'v' | 'x' | 'l' | 'c' | 'd' | 'm'))
+                    {
+                        ok = true;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+            }
+            if let Some(l) = cur_level.take() {
+                items.push((l, cur_title.trim().to_string(), cur_body.trim().to_string()));
+            }
+            cur_title = title;
+            cur_body.clear();
+            cur_level = Some(match name {
+                "h1" => 1,
+                "h2" => 2,
+                _ => 3,
+            });
+            continue;
+        }
 
-    if headings.is_empty() {
-        let mut text = String::new();
-        for p in doc.select(&sel_p) {
-            let t = p.text().collect::<String>().trim().to_string();
+        if name == "p" {
+            let t = el
+                .text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             if !t.is_empty() {
-                text.push_str(&t);
-                text.push('\n');
+                if cur_level.is_some() {
+                    cur_body.push_str(&t);
+                    cur_body.push('\n');
+                } else {
+                    plain.push_str(&t);
+                    plain.push('\n');
+                }
             }
         }
-        return text;
-    }
-
-    let mut nodes = Vec::new();
-    for n in doc.tree.root().children() {
-        nodes.push(n);
-    }
-
-    for p in doc.select(&sel_p) {
-        let t = p.text().collect::<String>().trim().to_string();
-        if !t.is_empty() {
-            cur_body.push_str(&t);
-            cur_body.push('\n');
-        }
-    }
-
-    for (lvl, title) in headings {
-        if let Some(l) = cur_level.take() {
-            items.push((l, cur_title.trim().to_string(), cur_body.trim().to_string()));
-            cur_body.clear();
-        }
-        cur_level = Some(lvl);
-        cur_title = title;
     }
 
     if let Some(l) = cur_level.take() {
         items.push((l, cur_title.trim().to_string(), cur_body.trim().to_string()));
     }
 
+    (items, plain)
+}
+
+fn extract_from_html_string(html: &str) -> String {
+    let (items, plain) = html_extract_items(html);
+    if items.is_empty() {
+        return plain;
+    }
     build_from_headings(items)
 }
 
@@ -266,6 +299,21 @@ fn docx_paragraphs(doc_xml: &[u8]) -> Result<Vec<(Option<u8>, String)>, String> 
                 } else if in_p && n.as_slice() == b"w:t" {
                     in_t = true;
                 } else if in_p && n.as_slice() == b"w:pStyle" {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            let v = a.unescape_value().map_err(|e| e.to_string())?;
+                            let v = v.as_ref();
+                            if v.starts_with("Heading") {
+                                let n = v.trim_start_matches("Heading").parse::<u8>().ok();
+                                heading_level = n;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(XEvent::Empty(e)) => {
+                let n = e.name().as_ref().to_vec();
+                if in_p && n.as_slice() == b"w:pStyle" {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == b"w:val" {
                             let v = a.unescape_value().map_err(|e| e.to_string())?;
@@ -383,7 +431,7 @@ fn epub_spine_items(opf_xml: &[u8]) -> Result<(Vec<String>, Vec<String>), String
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(XEvent::Start(e)) => {
+            Ok(XEvent::Start(e)) | Ok(XEvent::Empty(e)) => {
                 let n = e.name().as_ref().to_vec();
                 if n.ends_with(b"title") {
                     in_title = true;
@@ -454,13 +502,16 @@ fn extract_from_epub(path: &Path) -> Result<String, String> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let mut combined = String::new();
-    for t in titles {
-        if !t.trim().is_empty() {
-            combined.push_str(&format!("第1卷 {}\n", t.trim()));
-            break;
-        }
+    let volume_title = titles
+        .into_iter()
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or_default();
+
+    let mut all_items: Vec<(u8, String, String)> = Vec::new();
+    if !volume_title.trim().is_empty() {
+        all_items.push((1, volume_title.trim().to_string(), String::new()));
     }
+    let mut plain = String::new();
 
     for item in items {
         let name = if base.is_empty() {
@@ -470,16 +521,35 @@ fn extract_from_epub(path: &Path) -> Result<String, String> {
         };
         if let Ok(xhtml) = read_zip_file(&mut zip, &name) {
             let s = String::from_utf8_lossy(&xhtml).to_string();
-            let t = extract_from_html_string(&s);
-            if !t.trim().is_empty() {
-                combined.push_str(&t);
-                if !combined.ends_with('\n') {
-                    combined.push('\n');
+            let (mut its, p) = html_extract_items(&s);
+            for (lvl, title, body) in its.drain(..) {
+                let lvl = if lvl == 1 { 2 } else { lvl };
+                all_items.push((lvl, title, body));
+            }
+            if !p.trim().is_empty() {
+                plain.push_str(&p);
+                if !plain.ends_with('\n') {
+                    plain.push('\n');
                 }
             }
         }
     }
 
+    let mut combined = if all_items.is_empty() {
+        plain
+    } else {
+        let mut t = build_from_headings(all_items);
+        if !plain.trim().is_empty() {
+            if !t.ends_with('\n') {
+                t.push('\n');
+            }
+            t.push_str(&plain);
+        }
+        t
+    };
+    if !combined.ends_with('\n') {
+        combined.push('\n');
+    }
     Ok(combined)
 }
 
