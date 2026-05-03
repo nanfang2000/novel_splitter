@@ -77,6 +77,11 @@
 - `parse_outline_from_document_path(path, options, on_progress) -> Result<NovelOutline, String>`
   - 按扩展名自动识别输入格式：txt/epub/docx/md/html/pdf
   - 对非 TXT：先抽取文本并生成“合成 TXT”（用卷/章标题行做边界），再复用现有解析器
+- `parse_outline_from_document_dir(dir, options, on_progress) -> Result<DocumentDirImport, String>`
+  - 递归扫描目录内的章节文件（txt/epub/docx/md/html/pdf），按相对路径“自然排序”合并
+  - 默认映射：目录=卷、文件=章；卷名取目录名，章名取文件名（stem）
+  - 返回 `DocumentDirImport { merged_path, outline }`，其中 `merged_path` 是内部生成的合成 TXT（便于 split/debug）
+  - 说明：内部会使用特殊标记 `@@V` / `@@C` 生成稳定边界，并禁用后验校验（避免对合成编号做 numeric 校验）
 - `parse_outline_from_path_validated(...)`：显式走“后验校验”的版本（内部被 `parse_outline_from_path` 调用）
 - `split_to_dir(path, outline, out_dir) -> Result<Vec<PathBuf>, String>`
   - 按行号二次流式读取落盘（避免整本读入内存）
@@ -127,6 +132,12 @@
 - `cargo run --quiet --example diagnose_dir -- "<dir>"`
 - `cargo run --quiet --example diagnose_dir -- "<dir>" --json`
 - `cargo run --quiet --example diagnose_dir -- "<dir>" --json /tmp/reports.json`
+
+7) 导入任意文档/目录（多格式）
+- 单文件（txt/epub/docx/md/html/pdf）：
+  - `cargo run --quiet --example inspect_doc -- "<path>"`
+- 目录递归（目录=卷、文件=章）：
+  - `cargo run --quiet --example inspect_doc -- "<dir>"`
 
 ### 诊断 JSON 字段（简要）
 
