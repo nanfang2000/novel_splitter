@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 mod import;
 
-pub use import::{parse_outline_from_document_path, SourceFormat};
+pub use import::{
+    parse_outline_from_document_dir, parse_outline_from_document_path, DocumentDirImport, SourceFormat,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

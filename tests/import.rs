@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use novel_splitter::{parse_outline_from_document_path, ParseOptions};
+use novel_splitter::{parse_outline_from_document_dir, parse_outline_from_document_path, ParseOptions};
 
 fn mk_temp_dir(prefix: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -66,3 +66,25 @@ fn import_html_headings() {
     assert_eq!(outline.chapters.len(), 2);
 }
 
+#[test]
+fn import_dir_dir_as_volume_file_as_chapter() {
+    let dir = mk_temp_dir("novel_splitter_import_dir");
+    let v1 = dir.join("卷一");
+    let v2 = dir.join("卷二");
+    fs::create_dir_all(&v1).unwrap();
+    fs::create_dir_all(&v2).unwrap();
+
+    write_utf8(&v1.join("01_开篇.md"), "# 卷一\n\n## 章一\n\n正文\n");
+    write_utf8(&v1.join("02_继续.md"), "## 章二\n\n正文\n");
+    write_utf8(&v2.join("01_新卷.md"), "## 章一\n\n正文\n");
+
+    let mut options = ParseOptions::default();
+    options.include_preface_if_any = false;
+    options.enable_post_validate = false;
+    options.normalize_titles = true;
+
+    let res = parse_outline_from_document_dir(&dir, &options, |_| {}).unwrap();
+    assert_eq!(res.outline.volumes.len(), 2);
+    assert_eq!(res.outline.chapters.len(), 3);
+    assert!(res.outline.volumes.iter().any(|v| v.title.contains("卷")));
+}

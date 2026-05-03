@@ -24,6 +24,12 @@ pub enum SourceFormat {
     Pdf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentDirImport {
+    pub merged_path: PathBuf,
+    pub outline: crate::NovelOutline,
+}
+
 fn detect_format(path: &Path) -> SourceFormat {
     match path
         .extension()
@@ -40,6 +46,209 @@ fn detect_format(path: &Path) -> SourceFormat {
         "pdf" => SourceFormat::Pdf,
         _ => SourceFormat::Txt,
     }
+}
+
+fn extract_from_txt(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(String::from_utf8_lossy(&bytes[3..]).to_string());
+    }
+    let (utf8, _, had_err) = encoding_rs::UTF_8.decode(&bytes);
+    if !had_err {
+        return Ok(utf8.to_string());
+    }
+    let (gbk, _, _) = encoding_rs::GBK.decode(&bytes);
+    Ok(gbk.to_string())
+}
+
+fn natural_key(s: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut is_num = false;
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            if !is_num && !buf.is_empty() {
+                out.push((false, buf.to_ascii_lowercase()));
+                buf.clear();
+            }
+            is_num = true;
+            buf.push(c);
+        } else {
+            if is_num && !buf.is_empty() {
+                out.push((true, buf.trim_start_matches('0').to_string()));
+                buf.clear();
+            }
+            is_num = false;
+            buf.push(c);
+        }
+    }
+    if !buf.is_empty() {
+        if is_num {
+            out.push((true, buf.trim_start_matches('0').to_string()));
+        } else {
+            out.push((false, buf.to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+fn cmp_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ka = natural_key(a);
+    let kb = natural_key(b);
+    let n = ka.len().min(kb.len());
+    for i in 0..n {
+        let (na, sa) = &ka[i];
+        let (nb, sb) = &kb[i];
+        match (na, nb) {
+            (true, true) => {
+                let pa = sa.parse::<u64>().unwrap_or(0);
+                let pb = sb.parse::<u64>().unwrap_or(0);
+                let ord = pa.cmp(&pb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (false, false) => {
+                let ord = sa.cmp(sb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+        }
+    }
+    ka.len().cmp(&kb.len())
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    for ent in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let p = ent.map_err(|e| e.to_string())?.path();
+        if p.is_dir() {
+            collect_files(&p, out)?;
+        } else if matches!(
+            p.extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str(),
+            "txt" | "epub" | "docx" | "md" | "markdown" | "html" | "htm" | "xhtml" | "pdf"
+        ) {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn file_title(p: &Path) -> String {
+    p.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("chapter")
+        .replace('_', " ")
+        .replace('-', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn dir_title(p: &Path) -> String {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("卷")
+        .replace('_', " ")
+        .replace('-', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_any(path: &Path) -> Result<String, String> {
+    match detect_format(path) {
+        SourceFormat::Txt => extract_from_txt(path).map(|t| strip_gutenberg_boilerplate(&t)),
+        SourceFormat::Markdown => extract_from_markdown(path),
+        SourceFormat::Html => extract_from_html(path),
+        SourceFormat::Docx => extract_from_docx(path),
+        SourceFormat::Epub => extract_from_epub(path),
+        SourceFormat::Pdf => extract_from_pdf(path),
+    }
+}
+
+pub fn parse_outline_from_document_dir<F>(
+    dir: impl AsRef<Path>,
+    options: &ParseOptions,
+    mut on_progress: F,
+) -> Result<DocumentDirImport, String>
+where
+    F: FnMut(crate::ProgressEvent),
+{
+    let root = dir.as_ref();
+    let mut files = Vec::new();
+    collect_files(root, &mut files)?;
+    files.sort_by(|a, b| {
+        let ra = a.strip_prefix(root).ok();
+        let rb = b.strip_prefix(root).ok();
+        match (ra, rb) {
+            (Some(ra), Some(rb)) => cmp_natural(
+                &ra.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+                &rb.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+            ),
+            _ => cmp_natural(&a.to_string_lossy(), &b.to_string_lossy()),
+        }
+    });
+
+    let mut vol_order: Vec<String> = Vec::new();
+    let mut vol_map: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
+    for f in files {
+        let rel = f.strip_prefix(root).unwrap_or(&f);
+        let v = rel.parent().unwrap_or(Path::new(""));
+        let vname = if v.as_os_str().is_empty() {
+            options.default_volume.clone()
+        } else {
+            dir_title(v)
+        };
+        if !vol_map.contains_key(&vname) {
+            vol_order.push(vname.clone());
+        }
+        vol_map.entry(vname).or_default().push(f);
+    }
+
+    let mut merged = String::new();
+    let mut vol_idx = 0u32;
+    let mut ch_idx = 0u32;
+    for vname in vol_order {
+        let Some(fs) = vol_map.remove(&vname) else { continue };
+        vol_idx += 1;
+        merged.push_str(&format!("@@V {} {}\n\n", vol_idx, vname));
+        for f in fs {
+            ch_idx += 1;
+            let title = file_title(&f);
+            merged.push_str(&format!("@@C {} {}\n", ch_idx, title));
+            let body = extract_any(&f).unwrap_or_default();
+            merged.push_str(&body);
+            if !merged.ends_with('\n') {
+                merged.push('\n');
+            }
+            merged.push('\n');
+        }
+    }
+
+    let merged_path = write_temp_utf8(&merged)?;
+    on_progress(crate::ProgressEvent::Started);
+
+    let mut po = options.clone();
+    po.volume_patterns = vec![r"(?m)^\s*@@V\s*([0-9]{1,6})\s*(.*)\s*$".to_string()];
+    po.numeric_chapter_patterns = vec![r"(?m)^\s*@@C\s*([0-9]{1,6})\s*(.+?)\s*$".to_string()];
+    po.enabled_rule_sets = vec![crate::RuleSet::NumericChapter, crate::RuleSet::SpecialChapter];
+    po.enable_post_validate = false;
+
+    let mut outline = parse_outline_from_path(&merged_path, &po, on_progress)?;
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for ch in &outline.chapters {
+        used.insert(ch.volume.clone());
+    }
+    outline.volumes.retain(|v| used.contains(&v.title));
+    Ok(DocumentDirImport { merged_path, outline })
 }
 
 fn write_temp_utf8(text: &str) -> Result<PathBuf, String> {
